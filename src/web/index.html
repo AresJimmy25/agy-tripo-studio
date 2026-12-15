@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tripo Studio · 曜黑雕塑画廊</title>
+    <!--__INLINE_CSS__-->
+  </head>
+  <body>
+    <div id="app" class="atelier-root">
+      <!-- Full-bleed 3D Stage Canvas -->
+      <main id="stage-wrap" class="stage-wrap" aria-label="Tripo 3D 实时棚拍视口">
+        <div id="viewport-host" class="viewport-host"></div>
+
+        <!-- Subtle Vignette & Corner Precision Frame Marks -->
+        <div class="stage-reticle" aria-hidden="true">
+          <span class="reticle-corner tl"></span>
+          <span class="reticle-corner tr"></span>
+          <span class="reticle-corner bl"></span>
+          <span class="reticle-corner br"></span>
+        </div>
+
+        <!-- Drag & Drop 3D Model Curtain -->
+        <div id="drop-curtain" class="drop-curtain hidden">
+          <div class="drop-curtain-card">
+            <div class="drop-glyph">◇</div>
+            <div class="drop-title">松开即刻载入 3D 雕塑视口</div>
+            <div class="drop-sub">支持 .GLB · .GLTF · .OBJ · .STL · .FBX 本地无损检视</div>
+          </div>
+        </div>
+
+        <!-- Streaming Progress Overlay -->
+        <div id="stage-loader" class="stage-loader hidden">
+          <div class="loader-card">
+            <div class="loader-top">
+              <span class="loader-pulse"></span>
+              <span id="loader-text">正在载入 3D 模型…</span>
+            </div>
+            <div class="loader-track"><div id="loader-bar-fill" class="loader-fill"></div></div>
+          </div>
+        </div>
+      </main>
+
+      <!-- Floating Top Glass Island -->
+      <header class="top-island">
+        <div class="island-group island-left">
+          <button
+            type="button"
+            id="btn-toggle-left"
+            class="icon-pill active"
+            title="展开/收起创作抽屉"
+          >
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/>
+              <line x1="7.5" y1="3.5" x2="7.5" y2="16.5"/>
+            </svg>
+            <span>创作</span>
+          </button>
+
+          <div class="brand-lockup">
+            <svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" fill="none" aria-hidden="true">
+              <polygon points="16,3 28,9.8 16,16.5 4,9.8" fill="#c8ff2e"/>
+              <polygon points="4,9.8 16,16.5 16,29 4,22.2" fill="currentColor" fill-opacity="0.22"/>
+              <polygon points="28,9.8 16,16.5 16,29 28,22.2" fill="currentColor" fill-opacity="0.42"/>
+              <path d="M10.5 10 L21.5 10 M16 10 L16 23" stroke="#090a0e" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+            <div class="brand-copy">
+              <span class="brand-title">TRIPO STUDIO</span>
+              <span class="brand-sub">SCULPTURAL ATELIER</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Center Precision Mesh Telemetry -->
+        <div class="island-telemetry" aria-live="polite">
+          <span id="hud-format" class="telemetry-badge">展台</span>
+          <span id="hud-name" class="telemetry-name">雕塑画廊展台</span>
+          <span class="telemetry-sep" aria-hidden="true"></span>
+          <span id="hud-metrics" class="telemetry-metrics">—</span>
+        </div>
+
+        <!-- Right Account Switcher & Utility Island -->
+        <div class="island-group island-right">
+          <div id="account-anchor" class="account-anchor">
+            <button type="button" id="btn-account-menu" class="account-pill" title="切换 Tripo 登录账号或管理积分通道">
+              <span id="health-dot" class="status-dot"></span>
+              <span id="account-avatar" class="account-avatar">T</span>
+              <span class="account-meta">
+                <span id="account-pill-name" class="account-name">Tripo Studio 主账号</span>
+                <span id="health-label" class="account-sub">待连接 · OAuth</span>
+              </span>
+              <span class="account-caret">▾</span>
+            </button>
+            <div id="account-popover" class="account-popover hidden" role="dialog" aria-label="Tripo 账号切换"></div>
+          </div>
+
+          <button type="button" id="btn-theme-cycle" class="icon-btn" title="切换外观主题（深色 / 浅色 / 跟随）">
+            <span id="theme-icon">◐</span>
+          </button>
+
+          <button type="button" id="btn-open-settings" class="icon-btn" title="工作台设置">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <line x1="3.5" y1="5.5" x2="16.5" y2="5.5"/>
+              <circle cx="7.5" cy="5.5" r="1.8" fill="currentColor"/>
+              <line x1="3.5" y1="10" x2="16.5" y2="10"/>
+              <circle cx="13" cy="10" r="1.8" fill="currentColor"/>
+              <line x1="3.5" y1="14.5" x2="16.5" y2="14.5"/>
+              <circle cx="8.5" cy="14.5" r="1.8" fill="currentColor"/>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            id="btn-toggle-right"
+            class="icon-pill active"
+            title="展开/收起同步任务与本地归档"
+          >
+            <span>同步库</span>
+            <span id="live-running-badge" class="live-badge hidden">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- OAuth Pending Assist Banner (for multi-account incognito switch) -->
+      <div id="oauth-banner" class="oauth-banner hidden" role="status">
+        <div class="oauth-banner-copy">
+          <span class="oauth-spinner"></span>
+          <span id="oauth-banner-text">正在等待浏览器完成 Tripo Studio OAuth 授权…</span>
+        </div>
+        <div class="oauth-banner-actions">
+          <button type="button" id="btn-copy-oauth-url" class="ghost-xs">复制授权链接（无痕切号）</button>
+          <button type="button" id="btn-open-oauth-url" class="lime-xs">打开授权页</button>
+        </div>
+      </div>
+
+      <!-- Floating Collapsible Left Creation Drawer -->
+      <aside id="drawer-left" class="floating-drawer drawer-left">
+        <div class="drawer-header">
+          <div class="mode-tabs" role="tablist" aria-label="Tripo 生成模式">
+            <button type="button" class="mode-tab active" data-mode="text" role="tab">文生 3D</button>
+            <button type="button" class="mode-tab" data-mode="image" role="tab">单图 3D</button>
+            <button type="button" class="mode-tab" data-mode="multiview" role="tab">多视图</button>
+          </div>
+        </div>
+        <div id="creator-panel" class="drawer-body"></div>
+        <div id="creator-footer" class="drawer-footer"></div>
+      </aside>
+
+      <!-- Floating Collapsible Right Sync & Archive Drawer -->
+      <aside id="drawer-right" class="floating-drawer drawer-right">
+        <div class="drawer-header rail-header">
+          <div class="rail-tabs" role="tablist" aria-label="资产归档分类">
+            <button type="button" class="rail-tab active" data-rail-tab="jobs" role="tab">
+              任务 <span id="count-jobs" class="tab-count">0</span>
+            </button>
+            <button type="button" class="rail-tab" data-rail-tab="cloud" role="tab">
+              云库 <span id="count-cloud" class="tab-count">0</span>
+            </button>
+            <button type="button" class="rail-tab" data-rail-tab="local" role="tab">
+              本地 <span id="count-local" class="tab-count">0</span>
+            </button>
+          </div>
+          <button type="button" id="btn-sync-now" class="icon-btn subtle" title="立即同步对话需求与任务进度">
+            <span id="sync-icon">↻</span>
+          </button>
+        </div>
+        <div id="rail-body" class="drawer-body"></div>
+      </aside>
+
+      <!-- Optional Animation Playback Bar (auto-shown when model carries clips) -->
+      <div id="anim-bar" class="anim-bar hidden">
+        <button type="button" id="btn-anim-play" class="anim-play-btn" title="播放 / 暂停">⏸</button>
+        <select id="anim-clip-select" class="anim-select" aria-label="动作片段"></select>
+        <input id="anim-scrubber" type="range" min="0" max="1000" value="0" class="anim-range" />
+        <span id="anim-time" class="anim-time">0.0s / 0.0s</span>
+      </div>
+
+      <!-- Floating Bottom Viewport Control Dock -->
+      <footer class="bottom-dock" aria-label="视口控制坞">
+        <div class="dock-seg" role="group" aria-label="着色模式">
+          <button type="button" class="dock-btn active" data-shading="pbr">PBR</button>
+          <button type="button" class="dock-btn" data-shading="clay">泥塑</button>
+          <button type="button" class="dock-btn" data-shading="wire">线框</button>
+          <button type="button" class="dock-btn" data-shading="normals">法线</button>
+        </div>
+
+        <span class="dock-divider"></span>
+
+        <div class="dock-seg" role="group" aria-label="棚拍灯光">
+          <button type="button" class="dock-btn active" data-light="studio">棚拍</button>
+          <button type="button" class="dock-btn" data-light="dramatic">戏剧</button>
+          <button type="button" class="dock-btn" data-light="warm">暖阳</button>
+          <button type="button" class="dock-btn" data-light="daylight">日光</button>
+        </div>
+
+        <span class="dock-divider"></span>
+
+        <div class="dock-swatches" role="group" aria-label="展台背景">
+          <button type="button" class="bg-swatch active" data-bg="obsidian" style="--sw:#090a0e" title="曜黑展台"></button>
+          <button type="button" class="bg-swatch" data-bg="clay" style="--sw:#2a2d36" title="石膏灰"></button>
+          <button type="button" class="bg-swatch" data-bg="alabaster" style="--sw:#eceef2" title="画廊白"></button>
+          <button type="button" class="bg-swatch" data-bg="blueprint" style="--sw:#0f2647" title="工程蓝"></button>
+        </div>
+
+        <span class="dock-divider"></span>
+
+        <div class="dock-seg" role="group" aria-label="机位视角">
+          <button type="button" class="dock-btn" data-cam="iso">轴测</button>
+          <button type="button" class="dock-btn" data-cam="front">前</button>
+          <button type="button" class="dock-btn" data-cam="side">侧</button>
+          <button type="button" class="dock-btn" data-cam="top">顶</button>
+        </div>
+
+        <span class="dock-divider"></span>
+
+        <div class="dock-seg">
+          <button type="button" id="btn-grid" class="dock-btn active" title="地面网格">网格</button>
+          <button type="button" id="btn-rotate" class="dock-btn" title="转盘自动旋转">转盘</button>
+          <button type="button" id="btn-bounds" class="dock-btn" title="尺寸包围盒">框</button>
+          <button type="button" id="btn-snapshot" class="dock-btn" title="保存高清 PNG 棚拍截图">截图</button>
+          <button type="button" id="btn-export-active" class="dock-btn hidden" title="防覆盖导出当前模型到工作区">导出</button>
+          <button type="button" id="btn-send-chat" class="dock-btn dock-accent hidden" title="发送当前模型路径到对话交接 Blender / UE5">
+            发回对话 ↗
+          </button>
+        </div>
+      </footer>
+
+      <!-- Account Modal (Add / Edit OAuth or Platform API v3 Account) -->
+      <div id="account-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="添加或管理 Tripo 账号">
+        <div class="modal-card">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">ACCOUNT VAULT · 隔离切号</div>
+              <h2 id="account-modal-title" class="modal-title">添加 Tripo 账号</h2>
+            </div>
+            <button type="button" class="icon-btn" data-close-modal="account-modal" aria-label="关闭">✕</button>
+          </div>
+          <div id="account-modal-body" class="modal-body"></div>
+        </div>
+      </div>
+
+      <!-- Export Modal (Non-overwriting Workspace Export) -->
+      <div id="export-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="导出模型到工作区">
+        <div class="modal-card modal-sm">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">SAFE EXPORT · 防覆盖导出</div>
+              <h2 class="modal-title">导出 3D 模型副本</h2>
+            </div>
+            <button type="button" class="icon-btn" data-close-modal="export-modal" aria-label="关闭">✕</button>
+          </div>
+          <div id="export-modal-body" class="modal-body"></div>
+        </div>
+      </div>
+
+      <!-- Preferences Modal -->
+      <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="工作台设置">
+        <div class="modal-card modal-sm">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">ATELIER PREFERENCES</div>
+              <h2 class="modal-title">工作台偏好设置</h2>
+            </div>
+            <button type="button" class="icon-btn" data-close-modal="settings-modal" aria-label="关闭">✕</button>
+          </div>
+          <div id="settings-modal-body" class="modal-body"></div>
+        </div>
+      </div>
+
+      <!-- Toast Notifications -->
+      <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+    </div>
+
+    <!--__INLINE_JS__-->
+  </body>
+</html>

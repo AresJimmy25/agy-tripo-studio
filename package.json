@@ -1,0 +1,47 @@
+{
+  "name": "tripo-studio",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "Antigravity-native Sculptural Atelier 3D workstation and interactive Three.js PBR viewport plugin for Tripo 3D (Dual-channel Studio OAuth MCP + Open Platform REST API v3).",
+  "author": "AresJ",
+  "license": "MIT",
+  "homepage": "https://github.com/AresJimmy25/agy-tripo-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AresJimmy25/agy-tripo-studio.git"
+  },
+  "keywords": [
+    "antigravity",
+    "google-antigravity",
+    "tripo",
+    "tripo3d",
+    "mcp-app",
+    "mcp",
+    "3d",
+    "threejs",
+    "pbr",
+    "plugin"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "install:local": "node scripts/install.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@types/node": "^22.13.0",
+    "@types/three": "^0.175.0",
+    "esbuild": "^0.25.0",
+    "three": "^0.175.0",
+    "typescript": "^5.8.0"
+  }
+}

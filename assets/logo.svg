@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="tripoBg" x1="16" y1="14" x2="112" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#17191f"/>
+      <stop offset="100%" stop-color="#0b0c10"/>
+    </linearGradient>
+    <linearGradient id="tripoLime" x1="28" y1="24" x2="100" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d9ff4d"/>
+      <stop offset="55%" stop-color="#c8ff2e"/>
+      <stop offset="100%" stop-color="#7ef29d"/>
+    </linearGradient>
+    <linearGradient id="tripoFacet" x1="64" y1="30" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2c3340"/>
+      <stop offset="100%" stop-color="#151820"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% safe margin baked in -->
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#tripoBg)" stroke="#2b313d" stroke-width="2.5"/>
+  <!-- Subtle concentric reticle -->
+  <circle cx="64" cy="64" r="38" stroke="#c8ff2e" stroke-opacity="0.16" stroke-width="1.25" stroke-dasharray="3 4"/>
+  <!-- Sculptural isometric 3D T-prism -->
+  <polygon points="64,26 98,45 64,64 30,45" fill="url(#tripoLime)"/>
+  <polygon points="30,45 64,64 64,102 30,83" fill="#232833" stroke="#c8ff2e" stroke-opacity="0.35" stroke-width="1.2"/>
+  <polygon points="98,45 64,64 64,102 98,83" fill="url(#tripoFacet)" stroke="#c8ff2e" stroke-opacity="0.55" stroke-width="1.2"/>
+  <!-- Precision inner T-monogram bevel -->
+  <path d="M46 45 L82 45 M64 45 L64 84" stroke="#0b0c10" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M46 45 L82 45 M64 45 L64 84" stroke="#f5ffe0" stroke-opacity="0.85" stroke-width="2" stroke-linecap="round"/>
+  <!-- Corner lime calibration dot -->
+  <circle cx="96" cy="32" r="3.5" fill="#c8ff2e"/>
+</svg>
