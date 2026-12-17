@@ -352,3 +352,180 @@ test('synchronizes chat models via passive transcript scan and active register_t
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
 });
+
+test('unpacks EXT_meshopt_compression GLB on server and handles multi-chunk app_unpack_dropped_glb', async () => {
+  // Build a minimal valid EXT_meshopt_compression GLB (1 triangle, 3 vertices)
+  const vertexHdrSize = 1; // 1 group of <=16 verts -> 1 header byte
+  const tailSize = 32;
+  // Constant vertex buffer: 3 vertices of 12 bytes (3 float32 = [1, 2, 3])
+  const lastVert = new Uint8Array(new Float32Array([1.0, 2.0, 3.0]).buffer);
+  const compressedVerts = new Uint8Array(1 + 12 * vertexHdrSize + tailSize);
+  compressedVerts[0] = 0xa0;
+  compressedVerts.set(lastVert, compressedVerts.length - 12);
+
+  // Minimal TRIANGLES index buffer (1 tri: [0, 1, 2], header 0xe1, codetri 0xf0 -> table[0]=0x00 -> a=0,b=1,c=2)
+  const compressedIdx = new Uint8Array(1 + 1 + 16);
+  compressedIdx[0] = 0xe1;
+  compressedIdx[1] = 0xf0;
+
+  const pad4 = (n) => (n + 3) & ~3;
+  const idxOff = pad4(compressedVerts.length);
+  const binLen = pad4(idxOff + compressedIdx.length);
+  const binChunk = Buffer.alloc(binLen);
+  Buffer.from(compressedVerts).copy(binChunk, 0);
+  Buffer.from(compressedIdx).copy(binChunk, idxOff);
+
+  const gltfJson = {
+    asset: { version: '2.0', generator: 'tripo-test-meshopt' },
+    extensionsUsed: ['EXT_meshopt_compression'],
+    extensionsRequired: ['EXT_meshopt_compression'],
+    buffers: [
+      { byteLength: binLen },
+      { byteLength: 36 + 12, extensions: { EXT_meshopt_compression: { fallback: true } } },
+    ],
+    bufferViews: [
+      {
+        buffer: 1,
+        byteOffset: 0,
+        byteLength: 36,
+        byteStride: 12,
+        target: 34962,
+        extensions: {
+          EXT_meshopt_compression: {
+            buffer: 0,
+            byteOffset: 0,
+            byteLength: compressedVerts.length,
+            byteStride: 12,
+            count: 3,
+            mode: 'ATTRIBUTES',
+          },
+        },
+      },
+      {
+        buffer: 1,
+        byteOffset: 36,
+        byteLength: 12,
+        target: 34963,
+        extensions: {
+          EXT_meshopt_compression: {
+            buffer: 0,
+            byteOffset: idxOff,
+            byteLength: compressedIdx.length,
+            byteStride: 4,
+            count: 3,
+            mode: 'TRIANGLES',
+          },
+        },
+      },
+    ],
+    accessors: [
+      { bufferView: 0, byteOffset: 0, componentType: 5126, count: 3, type: 'VEC3', min: [1, 2, 3], max: [1, 2, 3] },
+      { bufferView: 1, byteOffset: 0, componentType: 5125, count: 3, type: 'SCALAR' },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    nodes: [{ mesh: 0 }],
+    scenes: [{ nodes: [0] }],
+    scene: 0,
+  };
+
+  const jsonRaw = Buffer.from(JSON.stringify(gltfJson), 'utf8');
+  const jsonPad = Buffer.alloc(pad4(jsonRaw.length), 0x20);
+  jsonRaw.copy(jsonPad);
+  const totalLen = 12 + 8 + jsonPad.length + 8 + binChunk.length;
+  const glbBuf = Buffer.alloc(totalLen);
+  glbBuf.writeUInt32LE(0x46546c67, 0);
+  glbBuf.writeUInt32LE(2, 4);
+  glbBuf.writeUInt32LE(totalLen, 8);
+  glbBuf.writeUInt32LE(jsonPad.length, 12);
+  glbBuf.writeUInt32LE(0x4e4f534a, 16);
+  jsonPad.copy(glbBuf, 20);
+  glbBuf.writeUInt32LE(binChunk.length, 20 + jsonPad.length);
+  glbBuf.writeUInt32LE(0x004e4942, 20 + jsonPad.length + 4);
+  binChunk.copy(glbBuf, 20 + jsonPad.length + 8);
+
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'tripo-meshopt-fixture-'));
+  const meshoptPath = join(fixtureDir, 'meshopt_tri.glb');
+  writeFileSync(meshoptPath, glbBuf);
+
+  try {
+    await withServer(async (client) => {
+      // 1. Default mode ('draco') streams compact Meshopt GLB untouched for fast browser pure-JS decoding
+      const rawChunk = await client.callTool({
+        name: 'app_read_model_chunk',
+        arguments: { filePath: meshoptPath, offset: 0, unpackMode: 'draco' },
+      });
+      assert.ok(!rawChunk.isError);
+      assert.equal(rawChunk.structuredContent?.unpacked, false);
+      assert.equal(rawChunk.structuredContent?.totalBytes, glbBuf.length);
+
+      // 2. unpackMode: 'all' transparently strips EXT_meshopt_compression using Node WASM decoder
+      const unpackedChunk = await client.callTool({
+        name: 'app_read_model_chunk',
+        arguments: { filePath: meshoptPath, offset: 0, unpackMode: 'all' },
+      });
+      assert.ok(!unpackedChunk.isError);
+      assert.equal(unpackedChunk.structuredContent?.unpacked, true);
+      const outGlb = Buffer.from(unpackedChunk.structuredContent?.chunkBase64, 'base64');
+      assert.equal(outGlb.readUInt32LE(0), 0x46546c67);
+      const outJsonLen = outGlb.readUInt32LE(12);
+      const outJson = JSON.parse(outGlb.toString('utf8', 20, 20 + outJsonLen));
+      assert.equal(outJson.extensionsRequired, undefined);
+      assert.equal(outJson.extensionsUsed, undefined);
+      const outBinOff = 20 + outJsonLen + 8;
+      const posBv = outJson.bufferViews[0];
+      const floats = new Float32Array(
+        outGlb.buffer,
+        outGlb.byteOffset + outBinOff + posBv.byteOffset,
+        9
+      );
+      assert.deepEqual(Array.from(floats), [1, 2, 3, 1, 2, 3, 1, 2, 3]);
+      const idxBv = outJson.bufferViews[1];
+      const indices = new Uint32Array(
+        outGlb.buffer,
+        outGlb.byteOffset + outBinOff + idxBv.byteOffset,
+        3
+      );
+      assert.deepEqual(Array.from(indices), [0, 1, 2]);
+
+      // 3. Multi-chunk drag-and-drop server unpack via app_unpack_dropped_glb -> previewToken
+      const half = Math.ceil(glbBuf.length / 2);
+      const up0 = await client.callTool({
+        name: 'app_unpack_dropped_glb',
+        arguments: {
+          sessionId: 'drop-test-1',
+          filename: 'meshopt_tri.glb',
+          chunkIndex: 0,
+          totalChunks: 2,
+          chunkBase64: glbBuf.subarray(0, half).toString('base64'),
+        },
+      });
+      assert.ok(!up0.isError);
+      assert.equal(up0.structuredContent?.ready, false);
+
+      const up1 = await client.callTool({
+        name: 'app_unpack_dropped_glb',
+        arguments: {
+          sessionId: 'drop-test-1',
+          filename: 'meshopt_tri.glb',
+          chunkIndex: 1,
+          totalChunks: 2,
+          chunkBase64: glbBuf.subarray(half).toString('base64'),
+        },
+      });
+      assert.ok(!up1.isError);
+      assert.equal(up1.structuredContent?.ready, true);
+      const token = up1.structuredContent?.previewToken;
+      assert.ok(token);
+
+      const tokenRead = await client.callTool({
+        name: 'app_read_model_chunk',
+        arguments: { previewToken: token, offset: 0 },
+      });
+      assert.ok(!tokenRead.isError);
+      assert.equal(tokenRead.structuredContent?.done, true);
+      assert.equal(tokenRead.structuredContent?.filename, 'meshopt_tri.glb');
+    });
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});

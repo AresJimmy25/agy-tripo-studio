@@ -81,6 +81,8 @@ export interface StudioJob {
 
 export interface CloudAssetItem {
   id: string;
+  taskId?: string;
+  modelId?: string;
   title: string;
   mode?: string;
   status?: string;

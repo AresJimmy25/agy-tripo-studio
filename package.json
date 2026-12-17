@@ -1,6 +1,6 @@
 {
   "name": "tripo-studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": false,
   "type": "module",
   "description": "Antigravity-native Sculptural Atelier 3D workstation and interactive Three.js PBR viewport plugin for Tripo 3D (Dual-channel Studio OAuth MCP + Open Platform REST API v3).",

@@ -27,6 +27,7 @@ import type {
   StudioPreferences,
   StudioState,
 } from './types.js';
+import { GlbPreviewCache, unpackGlbBuffer, type GlbUnpackMode } from './glbUnpack.js';
 
 export const SUPPORTED_MODEL_EXTS = new Set(['.glb', '.gltf', '.obj', '.stl', '.fbx']);
 export const SUPPORTED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
@@ -73,6 +74,15 @@ export class StudioStore {
   public readonly secretsDir: string;
   private readonly statePath: string;
   private state: StudioState;
+  private readonly glbCache = new GlbPreviewCache();
+  private readonly dropUploads = new Map<
+    string,
+    { filename: string; totalChunks: number; chunks: Array<Buffer | undefined>; createdAt: number }
+  >();
+  private readonly previewBuffers = new Map<
+    string,
+    { filename: string; format: string; buffer: Buffer; createdAt: number }
+  >();
 
   constructor(dataDir: string) {
     this.dataDir = resolve(dataDir);
@@ -502,6 +512,26 @@ export class StudioStore {
     return target;
   }
 
+  findArchivedModelForJob(taskId: string): string | undefined {
+    const safeId = taskId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const dir = join(this.downloadsDir, safeId);
+    if (!existsSync(dir)) return undefined;
+    try {
+      const entries = readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isFile() && SUPPORTED_MODEL_EXTS.has(extname(e.name).toLowerCase()))
+        .map((e) => {
+          const full = join(dir, e.name);
+          const st = statSync(full);
+          return { full, mtimeMs: st.mtimeMs, size: st.size };
+        })
+        .filter((x) => x.size > 0)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return entries[0]?.full;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Non-overwriting export into a workspace/target directory.
    * Automatically appends -2, -3... if a file with the same name already exists.
@@ -736,6 +766,167 @@ export class StudioStore {
       totalBytes,
       done: safeOffset + toRead >= totalBytes,
       chunkBase64: buf.toString('base64'),
+    };
+  }
+
+  async readModelChunkForPreview(opts: {
+    filePath?: string;
+    previewToken?: string;
+    offset?: number;
+    chunkBytes?: number;
+    unpackMode?: GlbUnpackMode;
+  }): Promise<{
+    filePath: string;
+    filename: string;
+    format: string;
+    offset: number;
+    bytesRead: number;
+    totalBytes: number;
+    done: boolean;
+    chunkBase64: string;
+    unpacked?: boolean;
+  }> {
+    const offset = opts.offset ?? 0;
+    const chunkBytes = opts.chunkBytes ?? 512 * 1024;
+    const safeLen = Math.max(16 * 1024, Math.min(Math.floor(chunkBytes), 640 * 1024));
+
+    if (opts.previewToken) {
+      const entry = this.previewBuffers.get(opts.previewToken);
+      if (!entry) {
+        throw new Error('临时预览缓存已失效，请重新拖入 3D 模型');
+      }
+      const totalBytes = entry.buffer.length;
+      const safeOffset = Math.max(0, Math.min(Math.floor(offset), totalBytes));
+      const toRead = Math.min(safeLen, totalBytes - safeOffset);
+      const slice = entry.buffer.subarray(safeOffset, safeOffset + toRead);
+      return {
+        filePath: `preview://${opts.previewToken}`,
+        filename: entry.filename,
+        format: entry.format,
+        offset: safeOffset,
+        bytesRead: toRead,
+        totalBytes,
+        done: safeOffset + toRead >= totalBytes,
+        chunkBase64: slice.toString('base64'),
+        unpacked: true,
+      };
+    }
+
+    const filePath = opts.filePath || '';
+    if (!filePath || filePath.includes('\0')) {
+      throw new Error('无效的文件路径');
+    }
+    const resolved = resolve(filePath);
+    if (!existsSync(resolved)) {
+      throw new Error(`未找到模型文件: ${resolved}`);
+    }
+    const ext = extname(resolved).toLowerCase();
+    if (!SUPPORTED_MODEL_EXTS.has(ext)) {
+      throw new Error(`不支持的 3D 格式 "${ext}"，支持：.glb, .gltf, .obj, .stl, .fbx`);
+    }
+    const st = statSync(resolved);
+    if (st.size > 150 * 1024 * 1024) {
+      throw new Error(`模型超过 150 MiB 预览上限 (${(st.size / 1048576).toFixed(1)} MiB)`);
+    }
+
+    const unpackMode: GlbUnpackMode = opts.unpackMode ?? 'draco';
+    if (ext === '.glb' && unpackMode !== 'none') {
+      const unpacked = await this.glbCache.getOrUnpackFile(resolved, st.mtimeMs, st.size, unpackMode);
+      if (unpacked) {
+        const totalBytes = unpacked.buffer.length;
+        const safeOffset = Math.max(0, Math.min(Math.floor(offset), totalBytes));
+        const toRead = Math.min(safeLen, totalBytes - safeOffset);
+        const slice = unpacked.buffer.subarray(safeOffset, safeOffset + toRead);
+        return {
+          filePath: resolved,
+          filename: basename(resolved),
+          format: 'glb',
+          offset: safeOffset,
+          bytesRead: toRead,
+          totalBytes,
+          done: safeOffset + toRead >= totalBytes,
+          chunkBase64: slice.toString('base64'),
+          unpacked: unpacked.unpackedMeshopt || unpacked.unpackedDraco,
+        };
+      }
+    }
+
+    return {
+      ...this.readModelChunk(resolved, offset, chunkBytes),
+      unpacked: false,
+    };
+  }
+
+  async receiveDroppedGlbChunk(opts: {
+    sessionId: string;
+    filename: string;
+    chunkIndex: number;
+    totalChunks: number;
+    chunkBase64: string;
+  }): Promise<{
+    ready: boolean;
+    previewToken?: string;
+    filename: string;
+    format: string;
+    totalBytes?: number;
+  }> {
+    const sid = opts.sessionId.trim();
+    if (!sid || opts.totalChunks < 1 || opts.totalChunks > 300 || opts.chunkIndex < 0 || opts.chunkIndex >= opts.totalChunks) {
+      throw new Error('无效的拖拽分片参数');
+    }
+
+    // Evict stale upload sessions (> 10 min)
+    const now = Date.now();
+    for (const [k, v] of this.dropUploads.entries()) {
+      if (now - v.createdAt > 10 * 60 * 1000) this.dropUploads.delete(k);
+    }
+
+    let session = this.dropUploads.get(sid);
+    if (!session) {
+      session = {
+        filename: basename(opts.filename || 'dropped.glb'),
+        totalChunks: opts.totalChunks,
+        chunks: new Array<Buffer | undefined>(opts.totalChunks).fill(undefined),
+        createdAt: now,
+      };
+      this.dropUploads.set(sid, session);
+    }
+
+    session.chunks[opts.chunkIndex] = Buffer.from(opts.chunkBase64 || '', 'base64');
+    const allReceived = session.chunks.every((c) => c !== undefined);
+    if (!allReceived) {
+      return { ready: false, filename: session.filename, format: 'glb' };
+    }
+
+    this.dropUploads.delete(sid);
+    const merged = Buffer.concat(session.chunks as Buffer[]);
+    if (merged.length > 150 * 1024 * 1024) {
+      throw new Error('拖拽模型超过 150 MiB 预览上限');
+    }
+
+    const unpacked = await unpackGlbBuffer(merged, 'all');
+    const previewToken = `drop_${randomUUID().slice(0, 12)}`;
+
+    // Keep at most 2 unpacked drop previews in memory
+    while (this.previewBuffers.size >= 2) {
+      const oldestKey = this.previewBuffers.keys().next().value;
+      if (oldestKey) this.previewBuffers.delete(oldestKey);
+      else break;
+    }
+
+    this.previewBuffers.set(previewToken, {
+      filename: session.filename,
+      format: 'glb',
+      buffer: unpacked.buffer,
+      createdAt: Date.now(),
+    });
+
+    return {
+      ready: true,
+      previewToken,
+      filename: session.filename,
+      format: 'glb',
+      totalBytes: unpacked.buffer.length,
     };
   }
 }

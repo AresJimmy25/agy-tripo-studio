@@ -6,6 +6,61 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { LightPreset, ViewportBg } from '../server/types.js';
+import { PureJsMeshoptDecoder } from './meshoptPureJs.js';
+
+export function inspectGlbExtensions(buffer: ArrayBuffer): { isGlb: boolean; hasMeshopt: boolean; hasDraco: boolean } {
+  if (buffer.byteLength < 20) return { isGlb: false, hasMeshopt: false, hasDraco: false };
+  const view = new DataView(buffer);
+  if (view.getUint32(0, true) !== 0x46546c67 || view.getUint32(4, true) !== 2) {
+    return { isGlb: false, hasMeshopt: false, hasDraco: false };
+  }
+  const jsonLen = view.getUint32(12, true);
+  const jsonType = view.getUint32(16, true);
+  if (jsonType !== 0x4e4f534a || 20 + jsonLen > buffer.byteLength) {
+    return { isGlb: false, hasMeshopt: false, hasDraco: false };
+  }
+  try {
+    const jsonText = new TextDecoder('utf-8').decode(new Uint8Array(buffer, 20, jsonLen));
+    const json = JSON.parse(jsonText) as {
+      extensionsUsed?: string[];
+      extensionsRequired?: string[];
+      bufferViews?: Array<{ extensions?: Record<string, unknown> }>;
+      meshes?: Array<{ primitives?: Array<{ extensions?: Record<string, unknown> }> }>;
+    };
+    const used = new Set([...(json.extensionsUsed || []), ...(json.extensionsRequired || [])]);
+    const hasMeshopt =
+      used.has('EXT_meshopt_compression') ||
+      Boolean(json.bufferViews?.some((bv) => Boolean(bv.extensions?.EXT_meshopt_compression)));
+    const hasDraco =
+      used.has('KHR_draco_mesh_compression') ||
+      Boolean(json.meshes?.some((m) => m.primitives?.some((p) => Boolean(p.extensions?.KHR_draco_mesh_compression))));
+    return { isGlb: true, hasMeshopt, hasDraco };
+  } catch {
+    return { isGlb: false, hasMeshopt: false, hasDraco: false };
+  }
+}
+
+function sniffImageMimeType(buf: ArrayBuffer, fallback = 'image/png'): string {
+  const bytes = new Uint8Array(buf, 0, Math.min(12, buf.byteLength));
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return fallback;
+}
 
 export type ShadingMode = 'pbr' | 'clay' | 'wire' | 'normals';
 export type CameraPreset = 'iso' | 'front' | 'side' | 'top' | 'fit';
@@ -129,6 +184,9 @@ export class StudioViewport {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.domElement.addEventListener('webglcontextlost', (ev) => {
+      ev.preventDefault();
+    });
     this.host.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
@@ -297,7 +355,49 @@ export class StudioViewport {
     }
 
     if (this.activeRoot) {
+      const isShowcase = this.showcaseGroup !== null && this.activeRoot.children[0] === this.showcaseGroup;
       this.scene.remove(this.activeRoot);
+      if (!isShowcase) {
+        const sharedMats = new Set<THREE.Material>([
+          this.clayMaterial,
+          this.wireBaseMaterial,
+          this.normalMaterial,
+        ]);
+        const disposedGeos = new Set<THREE.BufferGeometry>();
+        const disposedMats = new Set<THREE.Material>();
+        const disposedTex = new Set<THREE.Texture>();
+
+        const disposeMat = (m: THREE.Material | undefined) => {
+          if (!m || sharedMats.has(m) || disposedMats.has(m)) return;
+          disposedMats.add(m);
+          for (const val of Object.values(m as unknown as Record<string, unknown>)) {
+            if (val && typeof val === 'object' && (val as THREE.Texture).isTexture) {
+              const tex = val as THREE.Texture;
+              if (!disposedTex.has(tex)) {
+                disposedTex.add(tex);
+                tex.dispose();
+              }
+            }
+          }
+          m.dispose();
+        };
+
+        this.activeRoot.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            const mesh = obj as THREE.Mesh;
+            if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+              disposedGeos.add(mesh.geometry);
+              mesh.geometry.dispose();
+            }
+            const orig = this.originalMaterials.get(mesh);
+            const allMats = [
+              ...(Array.isArray(mesh.material) ? mesh.material : [mesh.material]),
+              ...(Array.isArray(orig) ? orig : orig ? [orig] : []),
+            ];
+            for (const m of allMats) disposeMat(m);
+          }
+        });
+      }
       this.activeRoot = null;
     }
   }
@@ -313,13 +413,15 @@ export class StudioViewport {
 
     const rawBox = new THREE.Box3().setFromObject(root);
     const rawSize = new THREE.Vector3();
-    rawBox.getSize(rawSize);
+    if (!rawBox.isEmpty()) {
+      rawBox.getSize(rawSize);
+    }
     const maxDim = Math.max(rawSize.x, rawSize.y, rawSize.z, 0.0001);
 
     const wrapper = new THREE.Group();
     wrapper.add(root);
 
-    if (!isShowcase) {
+    if (!isShowcase && !rawBox.isEmpty()) {
       const targetScale = 2.0 / maxDim;
       root.scale.multiplyScalar(targetScale);
       root.updateMatrixWorld(true);
@@ -434,6 +536,9 @@ export class StudioViewport {
 
     if (ext === 'glb' || ext === 'gltf') {
       const loader = new GLTFLoader();
+      // Pure-JS EXT_meshopt_compression decoder: decodes Tripo v3.5+ gltfpack GLBs under strict
+      // Antigravity CSP (default-src 'none', where WebAssembly.instantiate and Worker(blob:) are blocked).
+      loader.setMeshoptDecoder(PureJsMeshoptDecoder);
       // CSP-safe pure in-memory texture decoder (zero fetch(blob:...), 100% PBR fidelity under default-src 'none')
       loader.register((parser) => {
         const p = parser as unknown as {
@@ -468,7 +573,7 @@ export class StudioViewport {
           const promise = p
             .getDependency('bufferView', sourceDef.bufferView)
             .then(async (bufferView: ArrayBuffer) => {
-              const mimeType = sourceDef.mimeType || 'image/png';
+              const mimeType = sourceDef.mimeType || sniffImageMimeType(bufferView);
               const blob = new Blob([bufferView], { type: mimeType });
               let imageSource: ImageBitmap | HTMLImageElement;
 

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -56,6 +56,21 @@ const finalHtml = htmlTemplate
 
 const outHtmlPath = join(DIST, 'app.html');
 writeFileSync(outHtmlPath, finalHtml, 'utf8');
+
+// 3. Bundle official Node-side Meshopt & Draco decoder assets into dist/decoders for self-contained unpacking
+const decodersDist = join(DIST, 'decoders');
+mkdirSync(decodersDist, { recursive: true });
+const threeLibs = join(ROOT, 'node_modules', 'three', 'examples', 'jsm', 'libs');
+for (const [srcRel, dstName] of [
+  ['meshopt_decoder.module.js', 'meshopt_decoder.module.js'],
+  [join('draco', 'gltf', 'draco_wasm_wrapper.js'), 'draco_wasm_wrapper.js'],
+  [join('draco', 'gltf', 'draco_decoder.wasm'), 'draco_decoder.wasm'],
+]) {
+  const srcPath = join(threeLibs, srcRel);
+  if (existsSync(srcPath)) {
+    copyFileSync(srcPath, join(decodersDist, dstName));
+  }
+}
 
 const htmlSizeKb = (statSync(outHtmlPath).size / 1024).toFixed(1);
 const serverSizeKb = (statSync(join(DIST, 'server.mjs')).size / 1024).toFixed(1);

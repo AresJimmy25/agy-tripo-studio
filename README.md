@@ -6,7 +6,7 @@
     <img alt="Platform" src="https://img.shields.io/badge/Platform-Google%20Antigravity%20MCP%20App-c8ff2e?style=flat-square&labelColor=14171d" />
     <img alt="Engine" src="https://img.shields.io/badge/3D%20Engine-Tripo%203D%20(OAuth%20%2B%20API%20v3)-38bdf8?style=flat-square" />
     <img alt="Viewport" src="https://img.shields.io/badge/Viewport-Three.js%20PBR%20(CSP--Safe)-10b981?style=flat-square" />
-    <img alt="Version" src="https://img.shields.io/badge/Version-1.0.0-64748b?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/Version-1.1.0-64748b?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/License-MIT-94a3b8?style=flat-square" />
   </p>
 </div>
@@ -60,12 +60,12 @@
 ---
 
 ### 5. CSP 穿透 Three.js 实时 PBR 视口与防覆盖本地归档
-- **零外部 CDN、100% 贴图保真**：Antigravity MCP App 采用严格 `default-src 'none'` 沙箱策略，本插件内置纯内存 `createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' })` 贴图解码器（附 `<img>` 回退），零网络放行即可完整还原反照率、法线与金属粗糙度贴图。
+- **零外部 CDN、100% 贴图与压缩网格保真**：Antigravity MCP App 采用严格 `default-src 'none'` 沙箱策略（禁用外链、WASM 与 Blob Worker）。本插件内置纯内存 `createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' })` 贴图解码器、**纯 JS 无 WASM `EXT_meshopt_compression` 解码器**（原生秒开 Tripo v3.5+ `gltfpack` 模型）以及 **Node.js 服务端官方 Meshopt / Draco（`KHR_draco_mesh_compression`）自动解包兜底**，零网络放行即可完整还原压缩网格与反照率/法线/ORM 贴图。
 - **专业检视控制坞**：
   - 4 种着色：`PBR`（`RoomEnvironment` IBL + ACES Filmic）、`泥塑`、`线框`（电光青柠拓扑叠层）、`法线`；
   - 4 套棚拍光：`棚拍` / `戏剧` / `暖阳` / `日光`；4 套背景：`曜黑` / `石膏灰` / `画廊白` / `工程蓝`；
   - 机位预设（`轴测 / 前 / 侧 / 顶`）、地面网格、转盘自动旋转、包围盒、骨骼动画时间轴播放条、高清 PNG 棚拍截图；
-  - **512 KB 分片流式加载**：支持 150 MiB 以内的 `.glb / .gltf / .obj / .stl / .fbx`，亦可直接将本地 3D 文件拖入舞台即刻检视。
+  - **4 路并发 512 KB 分片流式加载**：支持 150 MiB 以内的 `.glb / .gltf / .obj / .stl / .fbx`（含 Meshopt、Draco、WebP 贴图压缩资产），亦可直接将本地 3D 文件拖入舞台即刻检视，并在切换模型时自动释放旧 GPU 显存。
 - **隔离归档 & 防覆盖导出**：成品默认归档于 `${PLUGIN_DATA}/downloads/`（不污染项目仓库），点击「导出」可将副本复制到目标工作区目录，遇到同名文件自动递增 `-2`、`-3` 后缀，绝不误覆盖已有资产。
 
 ![画廊白盒浅色主题、泥塑视口与本地归档面板](docs/screenshots/04-light-gallery-local-archive.png)
@@ -137,6 +137,16 @@ npm run build
 # 运行端到端 MCP App 协议、双通道多账号密钥隔离、Mock v3 API 与对话同步测试
 npm test
 ```
+
+---
+
+## 更新日志
+
+### v1.1.0
+- **修复 Tripo v3.5+（`gltfpack` / `EXT_meshopt_compression`）模型在严格 CSP 沙箱下无法预览的问题**：新增纯 JS 无 WASM Meshopt 解码器（支持 `ATTRIBUTES` / `TRIANGLES` / `INDICES` 与 `EXPONENTIAL` / `OCTAHEDRAL` / `QUATERNION` 滤镜），绕过 `default-src 'none'` 对 `WebAssembly.instantiate()` 的拦截。
+- **新增服务端 Node.js 官方 Meshopt / Draco（`KHR_draco_mesh_compression`）无损解包缓存与拖拽解包通道**：本地工作区 Blender 导出的 Draco + WebP GLB（含点击加载与直接拖拽）均可无报错直出 PBR 预览；客户端解码异常时自动回退服务端官方 WASM 解包。
+- **Tripo Studio OAuth MCP v3.5 协议适配**：完整适配 `tripo_text_to_model` / `tripo_image_to_model` / `tripo_multiview_to_model` / `tripo_create_image_upload_grant` / `tripo_export_model` / `tripo_get_model_export` / `tripo_list_model_assets` 工具集、幂等键与自动 GLB 导出轮询。
+- **加载速度与稳定性优化**：模型读取升级为 4 路并发分片并加入加载代次防竞态；切换模型自动释放旧几何体/材质/贴图 GPU 显存；修复 OAuth 云库仅返回 `model_id` 时无法导出下载预览以及本地归档路径缺失自愈问题。
 
 ---
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
@@ -107,10 +108,10 @@ function findCachedMcpRemoteProxy(): string | null {
 export function normalizeTripoStatus(raw: unknown): JobStatus {
   if (typeof raw !== 'string' || !raw.trim()) return 'unknown';
   const s = raw.trim().toLowerCase();
-  if (['success', 'succeeded', 'completed', 'complete', 'done', 'finished'].includes(s)) return 'completed';
-  if (['failed', 'error', 'cancelled', 'canceled', 'banned', 'expired', 'timeout'].includes(s)) return 'failed';
-  if (['running', 'processing', 'in_progress', 'generating', 'working', 'rendering'].includes(s)) return 'running';
-  if (['queued', 'waiting', 'pending', 'submitted', 'created', 'init'].includes(s)) return 'queued';
+  if (['success', 'succeed', 'succeeded', 'completed', 'complete', 'done', 'finished'].includes(s)) return 'completed';
+  if (['failed', 'fail', 'error', 'cancelled', 'canceled', 'banned', 'expired', 'timeout'].includes(s)) return 'failed';
+  if (['running', 'processing', 'in_progress', 'generating', 'working', 'rendering', 'submit'].includes(s)) return 'running';
+  if (['queued', 'waiting', 'pending', 'submitted', 'created', 'init', 'accept', 'admitting'].includes(s)) return 'queued';
   return 'unknown';
 }
 
@@ -212,6 +213,7 @@ function extractBestModelUrl(data: Record<string, unknown>): string | undefined 
     result?.model,
     data.pbr_model,
     data.model_url,
+    data.download_url,
     data.glb_url,
     data.model,
   ];
@@ -323,6 +325,7 @@ export class TripoUpstreamBridge {
   private lastError?: string;
   private checkedAt: string = new Date().toISOString();
   private balanceCache = new Map<string, AccountBalance>();
+  private cloudModelUrlCache = new Map<string, string>();
 
   private activeRuntime: ResolvedAccountRuntime;
   private readonly resolveActiveRuntime: () => ResolvedAccountRuntime;
@@ -492,7 +495,7 @@ export class TripoUpstreamBridge {
         }
 
         const client = new Client(
-          { name: 'tripo-studio-bridge', version: '1.0.0' },
+          { name: 'tripo-studio-bridge', version: '1.1.0' },
           { capabilities: {} }
         );
 
@@ -554,7 +557,19 @@ export class TripoUpstreamBridge {
   }
 
   private findOAuthTool(
-    intent: 'text' | 'image' | 'multiview' | 'status' | 'list' | 'balance' | 'upload'
+    intent:
+      | 'text'
+      | 'image'
+      | 'multiview'
+      | 'status'
+      | 'progress'
+      | 'list'
+      | 'balance'
+      | 'upload'
+      | 'upload_grant'
+      | 'export'
+      | 'get_export'
+      | 'get_asset'
   ): DiscoveredMcpTool | undefined {
     const tools = this.discoveredTools;
     const match = (predicate: (low: string, t: DiscoveredMcpTool) => boolean) =>
@@ -562,13 +577,13 @@ export class TripoUpstreamBridge {
 
     if (intent === 'text') {
       return (
-        match((n) => n === 'text_to_model' || n === 'text_to_3d' || n === 'generate_model_from_text') ||
+        match((n) => n === 'tripo_text_to_model' || n === 'text_to_model' || n === 'text_to_3d' || n === 'generate_model_from_text') ||
         match((n) => n.includes('text') && (n.includes('model') || n.includes('3d') || n.includes('gen')))
       );
     }
     if (intent === 'image') {
       return (
-        match((n) => n === 'image_to_model' || n === 'image_to_3d' || n === 'generate_model_from_image') ||
+        match((n) => n === 'tripo_image_to_model' || n === 'image_to_model' || n === 'image_to_3d' || n === 'generate_model_from_image') ||
         match(
           (n) =>
             n.includes('image') &&
@@ -579,27 +594,42 @@ export class TripoUpstreamBridge {
     }
     if (intent === 'multiview') {
       return (
-        match((n) => n === 'multiview_to_model' || n === 'multiview_to_3d') ||
+        match((n) => n === 'tripo_multiview_to_model' || n === 'multiview_to_model' || n === 'multiview_to_3d') ||
         match((n) => (n.includes('multiview') || n.includes('multi_view')) && (n.includes('model') || n.includes('3d') || n.includes('gen')))
       );
     }
     if (intent === 'status') {
       return (
-        match((n) => ['get_task_status', 'get_task', 'check_task', 'task_status', 'get_generation'].includes(n)) ||
-        match((n) => (n.includes('task') || n.includes('job') || n.includes('status')) && (n.includes('get') || n.includes('check') || n.includes('status')))
+        match((n) => ['tripo_get_model_task', 'get_task_status', 'get_task', 'check_task', 'task_status', 'get_generation'].includes(n)) ||
+        match((n) => (n.includes('model_task') || n.includes('task') || n.includes('job') || n.includes('status')) && !n.includes('image') && !n.includes('cancel') && (n.includes('get') || n.includes('check') || n.includes('status')))
       );
+    }
+    if (intent === 'progress') {
+      return match((n) => n === 'tripo_get_model_task_progress');
     }
     if (intent === 'list') {
       return (
-        match((n) => ['list_assets', 'list_models', 'list_tasks', 'get_assets', 'list_generations'].includes(n)) ||
-        match((n) => (n.includes('list') || n.includes('history')) && (n.includes('asset') || n.includes('model') || n.includes('task')))
+        match((n) => ['tripo_list_model_assets', 'list_assets', 'list_models', 'list_tasks', 'get_assets', 'list_generations'].includes(n)) ||
+        match((n) => (n.includes('list') || n.includes('history')) && !n.includes('image') && (n.includes('asset') || n.includes('model') || n.includes('task')))
       );
     }
     if (intent === 'balance') {
       return match((n) => n.includes('balance') || n.includes('credit') || n.includes('account') || n.includes('user'));
     }
+    if (intent === 'upload_grant') {
+      return match((n) => n === 'tripo_create_image_upload_grant');
+    }
     if (intent === 'upload') {
-      return match((n) => n.includes('upload'));
+      return match((n) => n === 'tripo_upload_image' || n.includes('upload'));
+    }
+    if (intent === 'export') {
+      return match((n) => n === 'tripo_export_model');
+    }
+    if (intent === 'get_export') {
+      return match((n) => n === 'tripo_get_model_export');
+    }
+    if (intent === 'get_asset') {
+      return match((n) => n === 'tripo_get_model_asset');
     }
     return undefined;
   }
@@ -983,19 +1013,36 @@ export class TripoUpstreamBridge {
       }
     };
 
+    if (props.has('idempotency_key')) {
+      args.idempotency_key = `tripo-${randomUUID()}`;
+    }
+
+    const rawModel = input.modelVersion && input.modelVersion !== 'auto' ? input.modelVersion.trim() : '';
+    const isSmartMesh = /^(nexus|p1|p2)/i.test(rawModel);
+    if (props.has('family')) {
+      args.family = isSmartMesh ? 'smart_mesh' : 'hd';
+    }
+    if (props.has('model_version')) {
+      if (rawModel) {
+        args.model_version = rawModel;
+      } else {
+        args.model_version = isSmartMesh ? 'Nexus-v2.0-20260801' : 'v3.5-20261108';
+      }
+    }
+
     if (input.mode === 'text') {
       const prompt = (input.prompt || '').trim();
       if (!prompt) throw new Error('文生 3D 模式必须填写提示词');
-      setIfSupported(['prompt', 'text', 'description'], prompt);
-      if (input.negativePrompt?.trim()) {
+      setIfSupported(['prompt_text', 'prompt', 'text', 'description'], prompt);
+      if (input.negativePrompt?.trim() && !isSmartMesh) {
         setIfSupported(['negative_prompt', 'negativePrompt'], input.negativePrompt.trim());
       }
     } else if (input.mode === 'image') {
       if (!input.image) throw new Error('图生 3D 模式请先选择参考图');
       const imgVal = await this.resolveOAuthImageInput(input.image);
-      setIfSupported(['image', 'image_url', 'image_path', 'input', 'file', 'file_path', 'url'], imgVal);
+      setIfSupported(['image_key', 'image', 'image_url', 'image_path', 'input', 'file', 'file_path', 'url'], imgVal);
       if (input.prompt?.trim()) {
-        setIfSupported(['prompt', 'text'], input.prompt.trim());
+        setIfSupported(['prompt_text', 'prompt', 'text'], input.prompt.trim());
       }
     } else {
       const views = input.views ?? [];
@@ -1017,11 +1064,15 @@ export class TripoUpstreamBridge {
       }
     }
 
-    if (input.modelVersion && input.modelVersion !== 'auto') {
+    if (input.modelVersion && input.modelVersion !== 'auto' && !args.model_version) {
       setIfSupported(['model', 'model_version', 'version'], input.modelVersion);
     }
-    if (input.texture !== undefined) setIfSupported(['texture', 'with_texture'], input.texture);
-    if (input.pbr !== undefined) setIfSupported(['pbr', 'enable_pbr'], input.pbr);
+    const textureEnabled = input.texture ?? true;
+    setIfSupported(['texture', 'with_texture'], textureEnabled);
+    if (textureEnabled) {
+      if (input.pbr !== undefined) setIfSupported(['pbr', 'enable_pbr'], input.pbr);
+      if (props.has('delight')) args.delight = true;
+    }
     if (input.faceLimit && input.faceLimit > 0) setIfSupported(['face_limit', 'faceLimit', 'polycount'], input.faceLimit);
     if (input.style?.trim()) setIfSupported(['style'], input.style.trim());
     if (typeof input.seed === 'number' && Number.isFinite(input.seed)) {
@@ -1029,8 +1080,12 @@ export class TripoUpstreamBridge {
     }
 
     const payload = await this.callOAuthTool(tool.name, args);
-    const taskId = extractTaskId(payload) || `tripo_${Date.now()}`;
-    const data = (payload.data && typeof payload.data === 'object' ? payload.data : payload) as Record<string, unknown>;
+    const data = (
+      (payload.task && typeof payload.task === 'object' ? payload.task : undefined) ||
+      (payload.data && typeof payload.data === 'object' ? payload.data : undefined) ||
+      payload
+    ) as Record<string, unknown>;
+    const taskId = extractTaskId(data) || extractTaskId(payload) || `tripo_${Date.now()}`;
     const status = normalizeTripoStatus(data.status ?? payload.status) || 'queued';
     const modelUrl = extractBestModelUrl(data) || extractBestModelUrl(payload);
     const displayUrl = pickString(data, ['display_url', 'studio_url', 'share_url']) || 'https://studio.tripo3d.ai';
@@ -1055,7 +1110,58 @@ export class TripoUpstreamBridge {
   }): Promise<string> {
     if (spec.url && /^https?:\/\//i.test(spec.url)) return spec.url;
 
-    // If OAuth MCP provides an upload tool, prefer uploading first
+    // Channel A (Studio OAuth MCP): prefer tripo_create_image_upload_grant + direct HTTPS PUT
+    const grantTool = this.findOAuthTool('upload_grant');
+    if (grantTool && (spec.localPath || spec.base64Data)) {
+      let buf: Buffer;
+      let mime = 'image/png';
+      if (spec.localPath) {
+        buf = readFileSync(spec.localPath);
+        const ext = extname(spec.localPath).toLowerCase();
+        mime = MIME_BY_EXT[ext] || 'image/png';
+      } else {
+        const raw = spec.base64Data || '';
+        const m = raw.match(/^data:(image\/[a-z+]+);base64,(.+)$/i);
+        if (m) {
+          mime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+          buf = Buffer.from(m[2], 'base64');
+        } else {
+          const ext = extname(spec.filename || 'ref.png').toLowerCase();
+          mime = MIME_BY_EXT[ext] || 'image/png';
+          buf = Buffer.from(raw, 'base64');
+        }
+      }
+      const grantRes = await this.callOAuthTool(grantTool.name, {
+        content_type: mime,
+        size_bytes: buf.byteLength,
+      });
+      const g = (
+        (grantRes.upload_grant && typeof grantRes.upload_grant === 'object' ? grantRes.upload_grant : undefined) ||
+        (grantRes.data && typeof grantRes.data === 'object' ? grantRes.data : undefined) ||
+        grantRes
+      ) as Record<string, unknown>;
+      const uploadUrl = pickString(g, ['upload_url', 'url']);
+      const objectKey = pickString(g, ['object_key', 'resource_key', 'file_token', 'key']);
+      if (uploadUrl && objectKey) {
+        const reqHeaders: Record<string, string> = { 'Content-Type': mime };
+        if (g.required_headers && typeof g.required_headers === 'object') {
+          for (const [hk, hv] of Object.entries(g.required_headers as Record<string, unknown>)) {
+            if (typeof hv === 'string') reqHeaders[hk] = hv;
+          }
+        }
+        const putRes = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: reqHeaders,
+          body: new Uint8Array(buf),
+        });
+        if (!putRes.ok) {
+          throw new Error(`Tripo Studio 图片上传失败（HTTP ${putRes.status}）`);
+        }
+        return objectKey;
+      }
+    }
+
+    // Legacy fallback: direct upload tool accepting local path
     const uploadTool = this.findOAuthTool('upload');
     if (uploadTool && (spec.localPath || spec.base64Data)) {
       try {
@@ -1063,7 +1169,7 @@ export class TripoUpstreamBridge {
         if (spec.localPath && (uploadTool.properties.has('file_path') || uploadTool.properties.has('path'))) {
           upArgs[uploadTool.properties.has('file_path') ? 'file_path' : 'path'] = spec.localPath;
           const upRes = await this.callOAuthTool(uploadTool.name, upArgs);
-          const tok = pickString(upRes, ['file_token', 'image_token', 'url', 'id']);
+          const tok = pickString(upRes, ['file_token', 'image_token', 'object_key', 'url', 'id']);
           if (tok) return tok;
         }
       } catch {
@@ -1079,6 +1185,66 @@ export class TripoUpstreamBridge {
       return `data:${mime};base64,${spec.base64Data}`;
     }
     throw new Error('缺少有效的参考图输入');
+  }
+
+  private async exportOAuthModelToUrl(modelId: string): Promise<string | undefined> {
+    await this.ensureOAuthConnected(false);
+    const exportTool = this.findOAuthTool('export');
+    const getExportTool = this.findOAuthTool('get_export');
+    const statusTool = this.findOAuthTool('status');
+    if (!modelId || !exportTool || !getExportTool || !statusTool) {
+      return undefined;
+    }
+
+    const key = statusTool.properties.has('task_id')
+      ? 'task_id'
+      : statusTool.properties.has('taskId')
+        ? 'taskId'
+        : statusTool.properties.has('generation_id')
+          ? 'generation_id'
+          : 'id';
+
+    const expRes = await this.callOAuthTool(exportTool.name, {
+      idempotency_key: `export-glb-${modelId}`,
+      source_model_id: modelId,
+      format: 'glb',
+    });
+    const expTask = (
+      (expRes.task && typeof expRes.task === 'object' ? expRes.task : undefined) ||
+      expRes
+    ) as Record<string, unknown>;
+    const directUrl = extractBestModelUrl(expTask) || extractBestModelUrl(expRes);
+    if (directUrl) return directUrl;
+
+    const expTaskId = extractTaskId(expTask) || extractTaskId(expRes);
+    if (!expTaskId) return undefined;
+
+    for (let poll = 0; poll < 40; poll++) {
+      const expStateRes = await this.callOAuthTool(statusTool.name, { [key]: expTaskId });
+      const expState = (
+        (expStateRes.task && typeof expStateRes.task === 'object' ? expStateRes.task : undefined) ||
+        expStateRes
+      ) as Record<string, unknown>;
+      const expStatus = normalizeTripoStatus(expState.status);
+      const exportId = pickString(expState, ['export_id']);
+      if (expStatus === 'completed' && exportId) {
+        const expObjRes = await this.callOAuthTool(getExportTool.name, { export_id: exportId });
+        const expObj = (
+          (expObjRes.export && typeof expObjRes.export === 'object' ? expObjRes.export : undefined) ||
+          (expObjRes.model_export && typeof expObjRes.model_export === 'object' ? expObjRes.model_export : undefined) ||
+          (expObjRes.data && typeof expObjRes.data === 'object' ? expObjRes.data : undefined) ||
+          expObjRes
+        ) as Record<string, unknown>;
+        return (
+          extractBestModelUrl(expObj) ||
+          extractBestModelUrl(expObjRes) ||
+          pickString(expObj, ['download_url', 'file_url', 'url'])
+        );
+      }
+      if (expStatus === 'failed') break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    return undefined;
   }
 
   async getTaskStatus(taskId: string): Promise<NormalizedTaskStatus> {
@@ -1131,28 +1297,65 @@ export class TripoUpstreamBridge {
           : 'id';
 
     const payload = await this.callOAuthTool(statusTool.name, { [key]: taskId });
-    const data = (payload.data && typeof payload.data === 'object' ? payload.data : payload) as Record<
-      string,
-      unknown
-    >;
+    const data = (
+      (payload.task && typeof payload.task === 'object' ? payload.task : undefined) ||
+      (payload.data && typeof payload.data === 'object' ? payload.data : undefined) ||
+      payload
+    ) as Record<string, unknown>;
     const status = normalizeTripoStatus(data.status ?? payload.status);
-    const progress =
+    let progress =
       typeof data.progress === 'number'
         ? Math.max(0, Math.min(100, Math.round(data.progress)))
-        : status === 'completed'
-          ? 100
-          : status === 'running'
-            ? 50
-            : 0;
+        : typeof data.percentage === 'number'
+          ? Math.max(0, Math.min(100, Math.round(data.percentage)))
+          : status === 'completed'
+            ? 100
+            : status === 'running'
+              ? 50
+              : 0;
+
+    let modelUrl = extractBestModelUrl(data) || extractBestModelUrl(payload);
+    let previewImageUrl = extractPreviewImageUrl(data) || extractPreviewImageUrl(payload);
+
+    // Tripo Studio OAuth MCP returns model_ids[] on succeeded generation tasks; trigger/fetch GLB export
+    if (status === 'completed' && !modelUrl) {
+      const modelIds = Array.isArray(data.model_ids)
+        ? data.model_ids.filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : [];
+      const modelId = modelIds[0];
+      const exportTool = this.findOAuthTool('export');
+      const getExportTool = this.findOAuthTool('get_export');
+      const getAssetTool = this.findOAuthTool('get_asset');
+      if (modelId && getAssetTool && !previewImageUrl) {
+        try {
+          const assetPayload = await this.callOAuthTool(getAssetTool.name, { model_id: modelId });
+          const assetObj = (
+            (assetPayload.model && typeof assetPayload.model === 'object' ? assetPayload.model : undefined) ||
+            (assetPayload.asset && typeof assetPayload.asset === 'object' ? assetPayload.asset : undefined) ||
+            assetPayload
+          ) as Record<string, unknown>;
+          previewImageUrl = extractPreviewImageUrl(assetObj) || extractPreviewImageUrl(assetPayload) || previewImageUrl;
+        } catch {
+          // ignore preview fetch failures
+        }
+      }
+      if (modelId) {
+        try {
+          modelUrl = await this.exportOAuthModelToUrl(modelId);
+        } catch {
+          // keep completed status even if auto-export is still settling
+        }
+      }
+    }
 
     return {
       taskId,
       status,
       progress,
-      modelUrl: extractBestModelUrl(data) || extractBestModelUrl(payload),
-      previewImageUrl: extractPreviewImageUrl(data) || extractPreviewImageUrl(payload),
+      modelUrl,
+      previewImageUrl,
       displayUrl: pickString(data, ['display_url', 'studio_url']) || 'https://studio.tripo3d.ai',
-      error: status === 'failed' ? pickString(data, ['error', 'message']) || '任务执行失败' : undefined,
+      error: status === 'failed' ? pickString(data, ['error', 'message', 'failure_reason']) || '任务执行失败' : undefined,
       raw: data,
     };
   }
@@ -1199,18 +1402,25 @@ export class TripoUpstreamBridge {
 
     const items: CloudAssetItem[] = rawList
       .map((item, idx) => {
-        const id = pickString(item, ['task_id', 'asset_id', 'model_id', 'id']) || `cloud_${idx}`;
+        const taskId = pickString(item, ['task_id', 'source_task_id', 'generation_task_id']);
+        const modelId = pickString(item, ['model_id', 'asset_id']);
+        const id = taskId || modelId || pickString(item, ['id']) || `cloud_${idx}`;
         const title = pickString(item, ['name', 'title', 'prompt']) || `云端模型 ${id.slice(0, 8)}`;
+        const remoteUrl = extractBestModelUrl(item);
+        if (remoteUrl) {
+          this.cloudModelUrlCache.set(id, remoteUrl);
+          if (modelId) this.cloudModelUrlCache.set(modelId, remoteUrl);
+        }
         return {
           id,
+          taskId,
+          modelId,
           title: title.slice(0, 80),
           mode: pickString(item, ['type', 'mode']),
           status: pickString(item, ['status']),
           createdAt: pickString(item, ['created_at', 'createdAt', 'updated_at']),
           thumbnailUrl: extractPreviewImageUrl(item),
-          modelUrl: extractBestModelUrl(item),
           displayUrl: pickString(item, ['display_url', 'studio_url']) || 'https://studio.tripo3d.ai',
-          raw: item,
         };
       })
       .filter((x) => Boolean(x.id));
@@ -1220,6 +1430,7 @@ export class TripoUpstreamBridge {
 
   async downloadTaskModel(opts: {
     taskId: string;
+    modelId?: string;
     targetDir: string;
     knownModelUrl?: string;
     preferredTitle?: string;
@@ -1231,16 +1442,50 @@ export class TripoUpstreamBridge {
     displayUrl?: string;
     modelUrl: string;
   }> {
-    let modelUrl = opts.knownModelUrl;
+    let modelUrl =
+      opts.knownModelUrl ||
+      this.cloudModelUrlCache.get(opts.taskId) ||
+      (opts.modelId ? this.cloudModelUrlCache.get(opts.modelId) : undefined);
     let displayUrl: string | undefined;
+    const runtime = this.resolveActiveRuntime();
 
     if (!modelUrl) {
-      const status = await this.getTaskStatus(opts.taskId);
-      if (status.status !== 'completed' && !status.modelUrl) {
-        throw new Error(`任务尚未完成（当前状态：${status.status}，进度 ${status.progress}%）`);
+      if (opts.modelId && runtime.profile.authMethod === 'oauth') {
+        try {
+          modelUrl = await this.exportOAuthModelToUrl(opts.modelId);
+          displayUrl = 'https://studio.tripo3d.ai';
+        } catch {
+          // fall through to task status lookup
+        }
       }
-      modelUrl = status.modelUrl;
-      displayUrl = status.displayUrl;
+
+      if (!modelUrl) {
+        let taskErr: unknown;
+        try {
+          const status = await this.getTaskStatus(opts.taskId);
+          if (status.status !== 'completed' && !status.modelUrl) {
+            taskErr = new Error(`任务尚未完成（当前状态：${status.status}，进度 ${status.progress}%）`);
+          } else {
+            modelUrl = status.modelUrl;
+            displayUrl = status.displayUrl;
+          }
+        } catch (err) {
+          taskErr = err;
+        }
+
+        // Cloud list items on OAuth channel may pass a model_id as taskId
+        if (!modelUrl && runtime.profile.authMethod === 'oauth') {
+          const candidateModelId = opts.modelId || opts.taskId;
+          try {
+            modelUrl = await this.exportOAuthModelToUrl(candidateModelId);
+            displayUrl = displayUrl || 'https://studio.tripo3d.ai';
+          } catch {
+            if (taskErr) throw taskErr;
+          }
+        } else if (!modelUrl && taskErr) {
+          throw taskErr;
+        }
+      }
     }
 
     if (!modelUrl) {
@@ -1249,15 +1494,14 @@ export class TripoUpstreamBridge {
 
     const res = await fetch(modelUrl);
     if (!res.ok) {
-      // Retry once by refreshing status in case presigned CDN link expired
-      if (opts.knownModelUrl) {
-        const fresh = await this.getTaskStatus(opts.taskId);
-        if (fresh.modelUrl && fresh.modelUrl !== opts.knownModelUrl) {
-          return this.downloadTaskModel({
-            ...opts,
-            knownModelUrl: fresh.modelUrl,
-          });
-        }
+      // Retry once by refreshing status / export in case presigned CDN link expired
+      if (opts.knownModelUrl || this.cloudModelUrlCache.has(opts.taskId)) {
+        this.cloudModelUrlCache.delete(opts.taskId);
+        if (opts.modelId) this.cloudModelUrlCache.delete(opts.modelId);
+        return this.downloadTaskModel({
+          ...opts,
+          knownModelUrl: undefined,
+        });
       }
       throw new Error(`下载 Tripo 3D 模型失败 (HTTP ${res.status})`);
     }

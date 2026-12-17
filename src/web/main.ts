@@ -3,7 +3,13 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { StudioViewport, type CameraPreset, type MeshTelemetry, type ShadingMode } from './viewport.js';
+import {
+  StudioViewport,
+  inspectGlbExtensions,
+  type CameraPreset,
+  type MeshTelemetry,
+  type ShadingMode,
+} from './viewport.js';
 import {
   STARTER_PROMPTS,
   formatCompactNum,
@@ -32,7 +38,7 @@ import type {
   ViewportBg,
 } from '../server/types.js';
 
-const app = new App({ name: 'Tripo Studio', version: '1.0.0' }, {});
+const app = new App({ name: 'Tripo Studio', version: '1.1.0' }, {});
 
 let hostTheme: 'dark' | 'light' = 'dark';
 let canMessageHost = false;
@@ -50,6 +56,8 @@ let activeModelName = '雕塑画廊展台';
 let submitting = false;
 let syncing = false;
 let cloudLoading = false;
+let activeLoadGen = 0;
+let bootstrapApplied = false;
 
 let accounts: AccountPublicInfo[] = [];
 let health: UpstreamHealth = {
@@ -385,77 +393,207 @@ function upsertLocalJob(job: StudioJob): void {
 }
 
 // ============================================================================
-// Chunked Local Model Loading (CSP-Safe 512 KB Streaming)
+// Chunked Local Model Loading (CSP-Safe Parallel 512 KB Streaming + Fallback)
 // ============================================================================
 
-async function loadLocalModelByPath(filePath: string, taskId?: string): Promise<void> {
-  setLoader(true, '正在分片流式读取 3D 模型…', 10);
-  try {
-    const chunks: Uint8Array[] = [];
-    let offset = 0;
-    let totalBytes = 0;
-    let filename = 'model.glb';
-    let format = 'glb';
+interface ModelChunkResponse {
+  filename: string;
+  format: string;
+  offset: number;
+  bytesRead: number;
+  totalBytes: number;
+  done: boolean;
+  chunkBase64: string;
+  unpacked?: boolean;
+}
 
-    while (true) {
-      const res = await callTool<{
-        filename: string;
-        format: string;
-        offset: number;
-        bytesRead: number;
-        totalBytes: number;
-        done: boolean;
-        chunkBase64: string;
-      }>('app_read_model_chunk', {
-        filePath,
-        offset,
-        chunkBytes: 512 * 1024,
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const sub = bytes.subarray(i, Math.min(i + step, bytes.length));
+    parts.push(String.fromCharCode(...sub));
+  }
+  return btoa(parts.join(''));
+}
+
+async function streamModelFromServer(
+  opts: { filePath?: string; previewToken?: string; unpackMode?: 'none' | 'draco' | 'all' },
+  gen: number,
+  progressLabelPrefix = '正在载入'
+): Promise<{ buffer: ArrayBuffer; filename: string; format: string; unpacked: boolean } | null> {
+  const CHUNK_SIZE = 512 * 1024;
+  const first = await callTool<ModelChunkResponse>('app_read_model_chunk', {
+    ...(opts.filePath ? { filePath: opts.filePath } : {}),
+    ...(opts.previewToken ? { previewToken: opts.previewToken } : {}),
+    ...(opts.unpackMode ? { unpackMode: opts.unpackMode } : {}),
+    offset: 0,
+    chunkBytes: CHUNK_SIZE,
+  });
+  if (gen !== activeLoadGen) return null;
+
+  const filename = first.filename || 'model.glb';
+  const format = first.format || 'glb';
+  const totalBytes = first.totalBytes || first.bytesRead || 0;
+  const firstBytes = first.chunkBase64 ? decodeBase64ToBytes(first.chunkBase64) : new Uint8Array(0);
+
+  if (first.done || firstBytes.byteLength >= totalBytes) {
+    setLoader(true, `${progressLabelPrefix} ${filename} (88%)…`, 88);
+    return {
+      buffer: firstBytes.buffer.slice(firstBytes.byteOffset, firstBytes.byteOffset + firstBytes.byteLength) as ArrayBuffer,
+      filename,
+      format,
+      unpacked: Boolean(first.unpacked),
+    };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  merged.set(firstBytes, 0);
+  let loadedBytes = firstBytes.byteLength;
+  setLoader(
+    true,
+    `${progressLabelPrefix} ${filename} (${Math.round((loadedBytes / totalBytes) * 86)}%)…`,
+    Math.round((loadedBytes / totalBytes) * 86)
+  );
+
+  const offsets: number[] = [];
+  for (let off = firstBytes.byteLength; off < totalBytes; off += CHUNK_SIZE) {
+    offsets.push(off);
+  }
+
+  // 4-way parallel chunk reads (well within Antigravity's 24-in-flight cap)
+  const concurrency = Math.min(4, offsets.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < offsets.length) {
+      if (gen !== activeLoadGen) return;
+      const off = offsets[cursor++];
+      const res = await callTool<ModelChunkResponse>('app_read_model_chunk', {
+        ...(opts.filePath ? { filePath: opts.filePath } : {}),
+        ...(opts.previewToken ? { previewToken: opts.previewToken } : {}),
+        ...(opts.unpackMode ? { unpackMode: opts.unpackMode } : {}),
+        offset: off,
+        chunkBytes: CHUNK_SIZE,
       });
-
-      filename = res.filename;
-      format = res.format;
-      totalBytes = res.totalBytes;
-
+      if (gen !== activeLoadGen) return;
       if (res.chunkBase64) {
-        const bin = atob(res.chunkBase64);
-        const arr = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-        chunks.push(arr);
+        const part = decodeBase64ToBytes(res.chunkBase64);
+        merged.set(part, off);
+        loadedBytes += part.byteLength;
+        const pct = Math.min(88, Math.round((loadedBytes / totalBytes) * 86));
+        setLoader(true, `${progressLabelPrefix} ${filename} (${pct}%)…`, pct);
       }
+    }
+  };
 
-      offset += res.bytesRead;
-      const pct = totalBytes > 0 ? Math.round((offset / totalBytes) * 85) : 80;
-      setLoader(true, `正在载入 ${filename} (${pct}%)…`, pct);
-      if (res.done || res.bytesRead <= 0) break;
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (gen !== activeLoadGen) return null;
+
+  return {
+    buffer: merged.buffer,
+    filename,
+    format,
+    unpacked: Boolean(first.unpacked),
+  };
+}
+
+async function unpackDroppedGlbViaServer(buf: ArrayBuffer, filename: string, gen: number): Promise<void> {
+  const bytes = new Uint8Array(buf);
+  const UPLOAD_CHUNK = 480 * 1024;
+  const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / UPLOAD_CHUNK));
+  const sessionId = `drop-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  let previewToken: string | undefined;
+  for (let i = 0; i < totalChunks; i++) {
+    if (gen !== activeLoadGen) return;
+    const start = i * UPLOAD_CHUNK;
+    const slice = bytes.subarray(start, Math.min(start + UPLOAD_CHUNK, bytes.byteLength));
+    const pct = Math.round(((i + 1) / totalChunks) * 42);
+    setLoader(true, `正在服务端解压压缩网格 ${filename} (${pct}%)…`, pct);
+    const res = await callTool<{ ready?: boolean; previewToken?: string }>('app_unpack_dropped_glb', {
+      sessionId,
+      filename,
+      chunkIndex: i,
+      totalChunks,
+      chunkBase64: encodeBytesToBase64(slice),
+    });
+    if (res.ready && res.previewToken) {
+      previewToken = res.previewToken;
+    }
+  }
+
+  if (gen !== activeLoadGen) return;
+  if (!previewToken) {
+    throw new Error('服务端未能完成压缩 GLB 解包');
+  }
+
+  const streamed = await streamModelFromServer({ previewToken }, gen, '正在回传解压网格');
+  if (!streamed || gen !== activeLoadGen) return;
+  setLoader(true, '正在解码 PBR 材质与网格…', 94);
+  await viewport.loadArrayBuffer(streamed.buffer, streamed.filename, streamed.format);
+}
+
+async function loadLocalModelByPath(
+  filePath: string,
+  taskId?: string,
+  opts?: { rethrowIfMissing?: boolean }
+): Promise<void> {
+  const gen = ++activeLoadGen;
+  setLoader(true, '正在分片流式读取 3D 模型…', 8);
+  try {
+    let streamed = await streamModelFromServer({ filePath, unpackMode: 'draco' }, gen);
+    if (!streamed || gen !== activeLoadGen) return;
+
+    setLoader(true, '正在解码 PBR 材质与网格…', 94);
+    try {
+      await viewport.loadArrayBuffer(streamed.buffer, streamed.filename, streamed.format);
+    } catch (decodeErr) {
+      // Automatic safety net: if client-side decoding fails on a compressed GLB, unpack via Node WASM
+      if (streamed.format.toLowerCase() === 'glb' && !streamed.unpacked) {
+        setLoader(true, '正在使用服务端官方解码器解压模型…', 30);
+        streamed = await streamModelFromServer({ filePath, unpackMode: 'all' }, gen, '正在载入解压模型');
+        if (!streamed || gen !== activeLoadGen) return;
+        setLoader(true, '正在装配 PBR 材质与网格…', 94);
+        await viewport.loadArrayBuffer(streamed.buffer, streamed.filename, streamed.format);
+      } else {
+        throw decodeErr;
+      }
     }
 
-    const totalLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
-    const merged = new Uint8Array(totalLen);
-    let cursor = 0;
-    for (const c of chunks) {
-      merged.set(c, cursor);
-      cursor += c.byteLength;
-    }
-
-    setLoader(true, `正在解码 PBR 材质与网格…`, 94);
-    await viewport.loadArrayBuffer(merged.buffer, filename, format);
-
+    if (gen !== activeLoadGen) return;
     activeLocalPath = filePath;
     if (taskId) activeTaskId = taskId;
     renderRail();
     setLoader(false);
-    toast(`已载入 3D 模型：${filename}`);
+    toast(`已载入 3D 模型：${streamed.filename}`);
   } catch (err) {
+    if (gen !== activeLoadGen) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (opts?.rethrowIfMissing && msg.includes('未找到模型文件')) {
+      throw err;
+    }
     setLoader(false);
-    toast(`载入模型失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    toast(`载入模型失败：${msg}`, 'error');
   }
 }
 
 async function previewJobIn3D(taskId: string): Promise<void> {
   const existing = jobs.find((j) => j.taskId === taskId);
   if (existing?.localPreviewPath) {
-    await loadLocalModelByPath(existing.localPreviewPath, taskId);
-    return;
+    try {
+      await loadLocalModelByPath(existing.localPreviewPath, taskId, { rethrowIfMissing: true });
+      return;
+    } catch {
+      // Cached path no longer exists on disk -> fall through and re-download from Tripo
+    }
   }
 
   setLoader(true, '正在从 Tripo 下载 PBR 3D 成品…', 18);
@@ -661,6 +799,7 @@ function openExportModal(sourcePath: string, titleHint?: string): void {
 
 function applyBootstrap(payload: StudioBootstrapPayload): void {
   if (!payload) return;
+  bootstrapApplied = true;
   dataDir = payload.dataDir || dataDir;
   if (payload.initialMode) currentMode = payload.initialMode;
   if (payload.health) health = payload.health;
@@ -1163,7 +1302,7 @@ elRailBody.addEventListener('click', async (ev) => {
         'app_download_job_asset',
         {
           taskId: btn.dataset.cloudPreview,
-          knownModelUrl: btn.dataset.cloudUrl || undefined,
+          modelId: btn.dataset.cloudModelId || undefined,
           title: btn.dataset.cloudTitle || undefined,
         }
       );
@@ -1389,16 +1528,37 @@ elStageWrap.addEventListener('drop', async (ev) => {
     return;
   }
   ev.preventDefault();
+  const gen = ++activeLoadGen;
   setLoader(true, `正在解码本地模型 ${file.name}…`, 50);
   try {
     const buf = await file.arrayBuffer();
-    await viewport.loadArrayBuffer(buf, file.name, ext);
+    if (gen !== activeLoadGen) return;
+    if (ext === 'glb') {
+      const extInfo = inspectGlbExtensions(buf);
+      if (extInfo.hasDraco) {
+        await unpackDroppedGlbViaServer(buf, file.name, gen);
+      } else {
+        try {
+          await viewport.loadArrayBuffer(buf, file.name, ext);
+        } catch (decodeErr) {
+          if (extInfo.isGlb) {
+            await unpackDroppedGlbViaServer(buf, file.name, gen);
+          } else {
+            throw decodeErr;
+          }
+        }
+      }
+    } else {
+      await viewport.loadArrayBuffer(buf, file.name, ext);
+    }
+    if (gen !== activeLoadGen) return;
     activeLocalPath = undefined;
     activeTaskId = undefined;
     renderRail();
     setLoader(false);
     toast(`已载入本地拖拽模型：${file.name}`);
   } catch (err) {
+    if (gen !== activeLoadGen) return;
     setLoader(false);
     toast(`本地模型解析失败：${err instanceof Error ? err.message : String(err)}`, 'error');
   }
@@ -1460,6 +1620,22 @@ async function initApp(): Promise<void> {
   renderCreator();
   renderAccountUI();
   renderRail();
+
+  // Fallback hydration if host restores the frame without replaying ontoolresult
+  setTimeout(() => {
+    if (bootstrapApplied) return;
+    void callTool<StudioBootstrapPayload>('app_get_state', {})
+      .then((st) => {
+        if (!bootstrapApplied && st && typeof st === 'object') {
+          applyBootstrap({
+            ...st,
+            initialMode: st.initialMode || currentMode,
+            focusViewport: Boolean(st.focusViewport),
+          });
+        }
+      })
+      .catch(() => {});
+  }, 700);
 
   // Live background sync timer: 4s when jobs are active / auth_pending, 12s when idle
   let tick = 0;

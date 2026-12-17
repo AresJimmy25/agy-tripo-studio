@@ -1,7 +1,7 @@
 {
   "name": "tripo-studio",
   "displayName": "Tripo Studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "基于 Google Antigravity（反重力）的 Tripo 3D 可视化雕塑画廊插件：支持 Studio OAuth 与 Platform API v3 双通道多账号秒切、对话 3D 制作需求自动直出同步与 CSP 穿透 Three.js PBR 实时视口。",
   "logo": "assets/logo.svg",
   "author": "AresJ",

@@ -11,6 +11,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { AntigravityChatSync, type ChatScanResult } from './chatSync.js';
 import { StudioStore } from './store.js';
+import type { GlbUnpackMode } from './glbUnpack.js';
 import { TripoUpstreamBridge, type SubmitGenerationInput } from './upstream.js';
 import type {
   AccountPublicInfo,
@@ -25,7 +26,7 @@ import type {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
-const PLUGIN_VERSION = '1.0.0';
+const PLUGIN_VERSION = '1.1.0';
 const APP_URI = 'ui://tripo-studio/app.html';
 
 function parseDataDir(): string {
@@ -89,6 +90,13 @@ function enrichPublicAccounts(): AccountPublicInfo[] {
 
 function sanitizeJobForPayload(job: StudioJob): StudioJob {
   const { remoteModelUrl: _omit, ...rest } = job;
+  if (rest.localPreviewPath && !existsSync(rest.localPreviewPath)) {
+    const recovered = store.findArchivedModelForJob(rest.taskId);
+    rest.localPreviewPath = recovered;
+  } else if (!rest.localPreviewPath && rest.status === 'completed') {
+    const recovered = store.findArchivedModelForJob(rest.taskId);
+    if (recovered) rest.localPreviewPath = recovered;
+  }
   return rest;
 }
 
@@ -513,11 +521,12 @@ const STUDIO_TOOLS = [
   {
     name: 'app_download_job_asset',
     title: 'Download Task Asset',
-    description: 'App-only: 下载指定 Tripo 任务的 3D 成品到插件本地归档。',
+    description: 'App-only: 下载指定 Tripo 任务或云库模型的 3D 成品到插件本地归档。',
     inputSchema: {
       type: 'object',
       properties: {
         taskId: { type: 'string' },
+        modelId: { type: 'string' },
         knownModelUrl: { type: 'string' },
         title: { type: 'string' },
       },
@@ -569,15 +578,34 @@ const STUDIO_TOOLS = [
   {
     name: 'app_read_model_chunk',
     title: 'Read Model Chunk',
-    description: 'App-only: 512 KB 分片流式读取本地 3D 模型供 CSP 沙箱 Three.js 渲染。',
+    description: 'App-only: 512 KB 分片流式读取本地 3D 模型（自动透传或服务端解压 Draco/Meshopt GLB）供 CSP 沙箱 Three.js 渲染。',
     inputSchema: {
       type: 'object',
       properties: {
         filePath: { type: 'string' },
+        previewToken: { type: 'string' },
         offset: { type: 'integer', minimum: 0 },
         chunkBytes: { type: 'integer', minimum: 16384, maximum: 655360 },
+        unpackMode: { type: 'string', enum: ['none', 'draco', 'all'] },
       },
-      required: ['filePath'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_unpack_dropped_glb',
+    title: 'Unpack Dropped Compressed GLB',
+    description: 'App-only: 在服务端 Node.js 解压浏览器拖拽的 Draco/Meshopt 压缩 GLB 供严格 CSP 沙箱预览。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        filename: { type: 'string' },
+        chunkIndex: { type: 'integer', minimum: 0 },
+        totalChunks: { type: 'integer', minimum: 1, maximum: 300 },
+        chunkBase64: { type: 'string' },
+      },
+      required: ['sessionId', 'filename', 'chunkIndex', 'totalChunks', 'chunkBase64'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -638,12 +666,13 @@ const STUDIO_TOOLS = [
 
 async function downloadAndAttachJob(
   taskId: string,
-  opts?: { knownModelUrl?: string; preferredTitle?: string }
+  opts?: { modelId?: string; knownModelUrl?: string; preferredTitle?: string }
 ): Promise<{ localPath: string; filename: string; format: string; sizeBytes: number; job: StudioJob }> {
   const existing = store.getJob(taskId);
   const targetDir = store.getJobDownloadDir(taskId);
   const dl = await upstream.downloadTaskModel({
     taskId,
+    modelId: opts?.modelId,
     targetDir,
     knownModelUrl: opts?.knownModelUrl || existing?.remoteModelUrl,
     preferredTitle: opts?.preferredTitle || existing?.title,
@@ -861,6 +890,8 @@ function buildBootstrapPayload(opts: {
     const job = store.getJob(opts.taskId);
     if (job?.localPreviewPath && existsSync(job.localPreviewPath)) {
       initialModelPath = job.localPreviewPath;
+    } else {
+      initialModelPath = store.findArchivedModelForJob(opts.taskId);
     }
   }
 
@@ -1525,6 +1556,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const taskId = String(args.taskId || '').trim();
         if (!taskId) return makeError('缺少 taskId');
         const dl = await downloadAndAttachJob(taskId, {
+          modelId: typeof args.modelId === 'string' && args.modelId.trim() ? args.modelId.trim() : undefined,
           knownModelUrl: typeof args.knownModelUrl === 'string' ? args.knownModelUrl : undefined,
           preferredTitle: typeof args.title === 'string' ? args.title : undefined,
         });
@@ -1555,12 +1587,25 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'app_read_model_chunk': {
-        const chunk = store.readModelChunk(
-          String(args.filePath || ''),
-          typeof args.offset === 'number' ? args.offset : 0,
-          typeof args.chunkBytes === 'number' ? args.chunkBytes : 512 * 1024
-        );
+        const chunk = await store.readModelChunkForPreview({
+          filePath: typeof args.filePath === 'string' ? args.filePath : undefined,
+          previewToken: typeof args.previewToken === 'string' ? args.previewToken : undefined,
+          offset: typeof args.offset === 'number' ? args.offset : 0,
+          chunkBytes: typeof args.chunkBytes === 'number' ? args.chunkBytes : 512 * 1024,
+          unpackMode: (args.unpackMode as GlbUnpackMode | undefined) ?? 'draco',
+        });
         return makeSuccess('OK', chunk as unknown as Record<string, unknown>);
+      }
+
+      case 'app_unpack_dropped_glb': {
+        const res = await store.receiveDroppedGlbChunk({
+          sessionId: String(args.sessionId || ''),
+          filename: String(args.filename || 'dropped.glb'),
+          chunkIndex: Number(args.chunkIndex ?? 0),
+          totalChunks: Number(args.totalChunks ?? 1),
+          chunkBase64: String(args.chunkBase64 || ''),
+        });
+        return makeSuccess('OK', res as unknown as Record<string, unknown>);
       }
 
       case 'app_export_model': {

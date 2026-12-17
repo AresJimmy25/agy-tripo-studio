@@ -460,8 +460,8 @@ export function renderRightRail(opts: {
                 <button
                   type="button"
                   class="lime-xs"
-                  data-cloud-preview="${esc(item.id)}"
-                  data-cloud-url="${esc(item.modelUrl || '')}"
+                  data-cloud-preview="${esc(item.taskId || item.id)}"
+                  data-cloud-model-id="${esc(item.modelId || '')}"
                   data-cloud-title="${esc(item.title)}"
                 >下载并 3D 预览</button>
               </div>
